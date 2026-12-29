@@ -78,13 +78,15 @@ public:
 	// maps the column indices to resolved chunk column positions
 	vector<idx_t> bound_column_indices;
 
-	column_binding_set_t bloom_probe_columns;
+	// key type of the non-passthrough probes per build column; INVALID when the probes disagree
+	column_binding_map_t<LogicalType> backward_probe_types;
 
 	// pipeline reference
 	shared_ptr<Pipeline> this_pipeline;
 
 	// lookup bloom filter by the column it was built on
 	shared_ptr<PTBloomFilter> GetBloomFilter(const ColumnBinding &col) const;
+	optional_ptr<PrefixRangeFilter> GetPrefixRangeFilter(const ColumnBinding &col) const;
 
 	// dynamic filter pushdown to table scans (forward pass only)
 	vector<ScanFilterTarget> pushdown_targets;

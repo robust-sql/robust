@@ -114,7 +114,21 @@ PhysicalOperator &LogicalCreateFilter::CreatePlan(ClientContext &context, Physic
 		for (const LogicalProbeFilter *probe_filter : related_probe_filter) {
 			if (!probe_filter->is_passthrough) {
 				auto &columns = probe_filter->filter_operation.build_columns;
-				physical->bloom_probe_columns.insert(columns.begin(), columns.end());
+				auto &probe_child = *probe_filter->children[0];
+				auto child_bindings = probe_child.GetColumnBindings();
+				for (idx_t j = 0; j < columns.size(); j++) {
+					LogicalType probe_type = LogicalType::INVALID;
+					for (idx_t k = 0; j < probe_filter->input_bindings.size() && k < child_bindings.size(); k++) {
+						if (child_bindings[k] == probe_filter->input_bindings[j]) {
+							probe_type = probe_child.types[k];
+							break;
+						}
+					}
+					auto entry = physical->backward_probe_types.emplace(columns[j], probe_type);
+					if (!entry.second && entry.first->second != probe_type) {
+						entry.first->second = LogicalType::INVALID;
+					}
+				}
 			}
 			if (probe_filter->physical) {
 				// TODO: keep either related_create_filter or related_create_filter_vec. Not both. Most likely we'll
