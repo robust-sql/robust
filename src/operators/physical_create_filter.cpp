@@ -447,7 +447,23 @@ void CreateFilterGlobalSinkState::PrepareFilters(ClientContext &context) {
 	}
 }
 
-void CreateFilterGlobalSinkState::InsertChunk(DataChunk &chunk, bool parallel) {
+void CreateFilterGlobalSinkState::InitializePrefixRangeLanes(ClientContext &context, idx_t task_count) {
+	build_task_count = task_count;
+	static constexpr idx_t MAX_PREFIX_RANGE_BUILD_MEMORY = 16ULL * 1024ULL * 1024ULL;
+	for (auto &entry : filters) {
+		auto &filter = entry.second;
+		if (!filter.prefix_range) {
+			continue;
+		}
+		const auto state_size = MaxValue<idx_t>(filter.prefix_range->GetBuildStateSize(), 1);
+		const auto lane_count = MinValue(task_count, MaxValue<idx_t>(MAX_PREFIX_RANGE_BUILD_MEMORY / state_size, 1));
+		for (idx_t i = 0; i < lane_count; i++) {
+			filter.prefix_lanes.push_back(filter.prefix_range->InitializeBuildState(context));
+		}
+	}
+}
+
+void CreateFilterGlobalSinkState::InsertChunk(DataChunk &chunk, bool parallel, idx_t task_idx) {
 	for (const auto &entry : filters) {
 		const auto &filter = entry.second;
 		if (filter.bloom) {
@@ -455,10 +471,16 @@ void CreateFilterGlobalSinkState::InsertChunk(DataChunk &chunk, bool parallel) {
 		}
 		if (filter.prefix_range) {
 			auto &keys = chunk.data[filter.chunk_index];
-			if (parallel) {
-				filter.prefix_range->InsertKeysParallel(keys, *filter.prefix_state);
-			} else {
+			if (!parallel) {
 				filter.prefix_range->InsertKeys(keys, *filter.prefix_state);
+				continue;
+			}
+			const auto lane_count = filter.prefix_lanes.size();
+			auto &lane = *filter.prefix_lanes[task_idx % lane_count];
+			if (lane_count < build_task_count) {
+				filter.prefix_range->InsertKeysParallel(keys, lane);
+			} else {
+				filter.prefix_range->InsertKeys(keys, lane);
 			}
 		}
 	}
@@ -579,6 +601,10 @@ void PhysicalCreateFilter::PostBuildFinalize(CreateFilterGlobalSinkState &gsink,
 		if (filter.prefix_range) {
 			filter.prefix_range->MergeBuildState(*filter.prefix_state);
 			filter.prefix_state.reset();
+			for (auto &lane : filter.prefix_lanes) {
+				filter.prefix_range->MergeBuildState(*lane);
+			}
+			filter.prefix_lanes.clear();
 		}
 		if (filter.bloom) {
 			filter.bloom->Seal(context);
@@ -599,9 +625,9 @@ namespace {
 class CreateFilterBuildTask : public ExecutorTask {
 public:
 	CreateFilterBuildTask(Pipeline &pipeline, shared_ptr<Event> event, const PhysicalCreateFilter &op,
-	                      CreateFilterGlobalSinkState &gsink, idx_t chunk_from, idx_t chunk_to)
+	                      CreateFilterGlobalSinkState &gsink, idx_t chunk_from, idx_t chunk_to, idx_t task_idx)
 	    : ExecutorTask(pipeline.GetClientContext(), std::move(event), op), gsink(gsink), chunk_from(chunk_from),
-	      chunk_to(chunk_to) {
+	      chunk_to(chunk_to), task_idx(task_idx) {
 	}
 
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
@@ -609,7 +635,7 @@ public:
 		gsink.total_data->InitializeScanChunk(chunk);
 		for (idx_t cid = chunk_from; cid < chunk_to; cid++) {
 			gsink.total_data->FetchChunk(cid, chunk);
-			gsink.InsertChunk(chunk, true);
+			gsink.InsertChunk(chunk, true, task_idx);
 		}
 		event->FinishTask();
 		return TaskExecutionResult::TASK_FINISHED;
@@ -623,6 +649,7 @@ private:
 	CreateFilterGlobalSinkState &gsink;
 	idx_t chunk_from;
 	idx_t chunk_to;
+	idx_t task_idx;
 };
 
 class CreateFilterBuildEvent : public BasePipelineEvent {
@@ -642,9 +669,11 @@ public:
 		for (idx_t cid = 0; cid < chunk_count;) {
 			const idx_t from = cid;
 			const idx_t to = MinValue<idx_t>(from + chunks_per_task, chunk_count);
-			tasks.push_back(make_uniq<CreateFilterBuildTask>(*pipeline, shared_from_this(), op, gsink, from, to));
+			tasks.push_back(
+			    make_uniq<CreateFilterBuildTask>(*pipeline, shared_from_this(), op, gsink, from, to, tasks.size()));
 			cid = to;
 		}
+		gsink.InitializePrefixRangeLanes(client, tasks.size());
 		SetTasks(std::move(tasks));
 	}
 

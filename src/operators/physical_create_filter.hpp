@@ -122,7 +122,8 @@ class CreateFilterGlobalSinkState : public GlobalSinkState {
 public:
 	CreateFilterGlobalSinkState(ClientContext &context, const PhysicalCreateFilter &op);
 	void PrepareFilters(ClientContext &context);
-	void InsertChunk(DataChunk &chunk, bool parallel);
+	void InsertChunk(DataChunk &chunk, bool parallel, idx_t task_idx = 0);
+	void InitializePrefixRangeLanes(ClientContext &context, idx_t task_count);
 
 	struct ColumnFilter {
 		idx_t stats_index;
@@ -130,7 +131,10 @@ public:
 		shared_ptr<PTBloomFilter> bloom;
 		unique_ptr<PrefixRangeFilter> prefix_range;
 		unique_ptr<PrefixRangeFilter::BuildState> prefix_state;
+		// per-task bitmaps for the parallel build, so tasks do not contend on one bitmap
+		vector<unique_ptr<PrefixRangeFilter::BuildState>> prefix_lanes;
 	};
+	idx_t build_task_count = 0;
 	column_binding_map_t<ColumnFilter> filters;
 	vector<bool> push_prefix_range;
 	string scan_filter_type = "all";
