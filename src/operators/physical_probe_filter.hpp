@@ -16,6 +16,8 @@ public:
 	}
 
 	vector<shared_ptr<PTBloomFilter>> bloom_filters;
+	// parallel to bloom_filters; set where the create built a prefix range filter instead
+	vector<optional_ptr<PrefixRangeFilter>> prefix_filters;
 	bool bloom_filters_initialized;
 
 	// reusable buffers to avoid per-chunk heap allocations

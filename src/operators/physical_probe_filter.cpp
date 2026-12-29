@@ -93,6 +93,13 @@ OperatorResultType PhysicalProbeFilter::ExecuteInternal(ExecutionContext &contex
 			// lookup bloom filters by build column binding
 			for (const auto &build_col : filter_operation->build_columns) {
 				for (auto *create_filter : related_create_filter_vec) {
+					auto prf = create_filter->GetPrefixRangeFilter(build_col);
+					if (prf) {
+						state.bloom_filters.push_back(nullptr);
+						state.prefix_filters.push_back(prf);
+						state.sel_vector.emplace_back(STANDARD_VECTOR_SIZE);
+						break;
+					}
 					auto bf = create_filter->GetBloomFilter(build_col);
 					if (bf) {
 						string build_table =
@@ -104,6 +111,7 @@ OperatorResultType PhysicalProbeFilter::ExecuteInternal(ExecutionContext &contex
 						         (unsigned long long)build_col.table_index.index,
 						         (unsigned long long)build_col.column_index, build_table.c_str());
 						state.bloom_filters.push_back(bf);
+						state.prefix_filters.push_back(nullptr);
 						state.sel_vector.emplace_back(STANDARD_VECTOR_SIZE);
 						break; // found the filter for this column
 					}
@@ -139,6 +147,23 @@ OperatorResultType PhysicalProbeFilter::ExecuteInternal(ExecutionContext &contex
 	}
 
 	for (int i = 0; i < state.bloom_filters.size(); i++) {
+		if (state.prefix_filters[i]) {
+			result_count = state.prefix_filters[i]->LookupKeys(input.data[bound_column_indices[i]],
+			                                                   state.sel_vector[i], row_num);
+			if (result_count == 0) {
+				probe_timer.reset();
+				if (profiling_stats) {
+					profiling_stats->rows_in.fetch_add(original_row_num, std::memory_order_relaxed);
+				}
+				chunk.SetChildCardinality(0);
+				return OperatorResultType::NEED_MORE_INPUT;
+			}
+			if (result_count < row_num) {
+				input.Slice(state.sel_vector[i], result_count);
+				row_num = result_count;
+			}
+			continue;
+		}
 		auto bf = state.bloom_filters[i];
 		if (!bf || !bf->finalized_) {
 			D_PRINT("skipped - bloom filter not ready");

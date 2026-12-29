@@ -187,17 +187,26 @@ static void UpdateMinMax(Vector &vec, ColumnMinMax &mm, bool collect_prf_bounds)
 CreateFilterGlobalSinkState::CreateFilterGlobalSinkState(ClientContext &context, const PhysicalCreateFilter &op)
     : op(op) {
 	total_data = make_uniq<ColumnDataCollection>(context, op.types);
+	Value v;
+	if (context.TryGetCurrentSetting("robust_filter_type", v)) {
+		scan_filter_type = v.GetValue<string>();
+	}
+	collect_prf_bounds.resize(op.bound_column_indices.size(), false);
+	for (idx_t i = 0; i < collect_prf_bounds.size() && scan_filter_type == "all"; i++) {
+		auto entry = op.backward_probe_types.find(op.filter_operation->build_columns[i]);
+		const auto &build_type = op.types[op.bound_column_indices[i]];
+		if (entry != op.backward_probe_types.end() && entry->second == build_type &&
+		    PrefixRangeFilter::SupportedType(build_type) &&
+		    (build_type.id() != LogicalTypeId::VARCHAR || StringType::GetCollation(build_type).empty())) {
+			collect_prf_bounds[i] = true;
+		}
+	}
 	// resolve shared probe-empty flag once (single-threaded); forward pass only
 	if (op.is_forward_pass) {
 		auto reg = GetProbeEmptyRegistry(context);
 		if (reg) {
 			probe_empty_flag = reg->GetOrCreate(op.filter_operation->probe_table_idx);
 		}
-		Value v;
-		if (context.TryGetCurrentSetting("robust_filter_type", v)) {
-			scan_filter_type = v.GetValue<string>();
-		}
-		collect_prf_bounds.resize(op.bound_column_indices.size(), false);
 		for (const auto &target : op.pushdown_targets) {
 			target.dynamic_filters->ClearFilters(op);
 			if (scan_filter_type == "all" && target.allow_prf &&
@@ -223,8 +232,10 @@ CreateFilterLocalSinkState::CreateFilterLocalSinkState(ClientContext &context, c
     : client_context(context) {
 	local_data = make_uniq<ColumnDataCollection>(client_context, op.types);
 	// initialize min-max and distinct tracking for each build column
-	if (op.is_forward_pass) {
+	if (op.is_forward_pass || !op.backward_probe_types.empty()) {
 		local_min_max.resize(op.bound_column_indices.size());
+	}
+	if (op.is_forward_pass) {
 		local_distinct.resize(op.bound_column_indices.size());
 	}
 }
@@ -257,7 +268,7 @@ SinkResultType PhysicalCreateFilter::Sink(ExecutionContext &context, DataChunk &
 	}
 
 	// compute min-max using typed pointer access
-	if (is_forward_pass && !local_state.local_min_max.empty() && chunk.size() > 0) {
+	if (!local_state.local_min_max.empty() && chunk.size() > 0) {
 		for (idx_t i = 0; i < bound_column_indices.size() && i < local_state.local_min_max.size(); i++) {
 			idx_t col_idx = bound_column_indices[i];
 			if (col_idx >= chunk.ColumnCount()) {
@@ -388,7 +399,28 @@ void CreateFilterGlobalSinkState::PrepareFilters(ClientContext &context) {
 		auto &filter = filters[binding];
 		filter.stats_index = i;
 		filter.chunk_index = op.bound_column_indices[i];
-		bool needs_bloom = op.bloom_probe_columns.count(binding) > 0;
+		const auto &build_type = op.types[filter.chunk_index];
+		auto init_prefix_range = [&](idx_t bits) {
+			if (!filter.prefix_range) {
+				const auto &bounds = column_min_max[i];
+				filter.prefix_range = PrefixRangeFilter::CreatePrefixRangeFilter(build_type);
+				filter.prefix_range->Initialize(context, rows, bounds.min_val, bounds.max_val, bits);
+				filter.prefix_state = filter.prefix_range->InitializeBuildState(context);
+			}
+		};
+		bool needs_bloom = false;
+		auto probe_entry = op.backward_probe_types.find(binding);
+		if (probe_entry != op.backward_probe_types.end()) {
+			idx_t bits = 0;
+			if (rows > 0 && collect_prf_bounds[i] && probe_entry->second == build_type && i < column_min_max.size()) {
+				bits = PrefixRangeBitBudget(column_min_max[i], rows);
+			}
+			if (bits) {
+				init_prefix_range(bits);
+			} else {
+				needs_bloom = true;
+			}
+		}
 		for (idx_t t = 0; t < op.pushdown_targets.size(); t++) {
 			const auto &target = op.pushdown_targets[t];
 			if (target.build_column != binding) {
@@ -403,12 +435,7 @@ void CreateFilterGlobalSinkState::PrepareFilters(ClientContext &context) {
 				needs_bloom = true;
 				continue;
 			}
-			if (!filter.prefix_range) {
-				const auto &bounds = column_min_max[i];
-				filter.prefix_range = PrefixRangeFilter::CreatePrefixRangeFilter(target.column_type);
-				filter.prefix_range->Initialize(context, rows, bounds.min_val, bounds.max_val, bits);
-				filter.prefix_state = filter.prefix_range->InitializeBuildState(context);
-			}
+			init_prefix_range(bits);
 			push_prefix_range[t] = true;
 		}
 		if (needs_bloom || !filter.prefix_range) {
@@ -684,6 +711,15 @@ unique_ptr<GlobalSinkState> PhysicalCreateFilter::GetGlobalSinkState(ClientConte
 
 unique_ptr<LocalSinkState> PhysicalCreateFilter::GetLocalSinkState(ExecutionContext &context) const {
 	return make_uniq<CreateFilterLocalSinkState>(context.client, *this);
+}
+
+optional_ptr<PrefixRangeFilter> PhysicalCreateFilter::GetPrefixRangeFilter(const ColumnBinding &col) const {
+	const auto &filters = sink_state->Cast<CreateFilterGlobalSinkState>().filters;
+	auto it = filters.find(col);
+	if (it != filters.end() && it->second.prefix_range) {
+		return it->second.prefix_range.get();
+	}
+	return nullptr;
 }
 
 shared_ptr<PTBloomFilter> PhysicalCreateFilter::GetBloomFilter(const ColumnBinding &col) const {
