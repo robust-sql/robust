@@ -11,7 +11,7 @@ struct ScanFilterTarget {
 	ColumnBinding build_column;
 	LogicalType column_type;
 	string column_name;
-	idx_t max_prf_build_rows = 0;
+	bool allow_prf = false;
 };
 
 } // namespace duckdb

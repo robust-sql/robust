@@ -6,7 +6,6 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/optimizer/join_filter_pushdown_optimizer.hpp"
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/common/types.hpp"
@@ -1647,7 +1646,6 @@ void RobustOptimizerContextState::SetupDynamicFilterPushdown(LogicalOperator *pl
 
 	// for each forward-pass CREATE_FILTER, set up pushdown targets
 	for (auto *create_filter : forward_creates) {
-		const bool build_has_filter = JoinFilterPushdownOptimizer::IsFiltering(create_filter->children[0]);
 		D_PRINTF("[PUSHDOWN-SETUP] CREATE_FILTER build=table_%llu, related_probe_filter=%zu",
 		         (unsigned long long)create_filter->filter_operation.build_table_idx,
 		         create_filter->related_probe_filter.size());
@@ -1708,11 +1706,7 @@ void RobustOptimizerContextState::SetupDynamicFilterPushdown(LogicalOperator *pl
 				target.column_name = col_name;
 				if (probe_filter->filter_operation.can_push_prf && get->function.filter_pushdown &&
 				    probe_col.table_index == get->table_index && primary_idx < get->returned_types.size()) {
-					// Match DuckDB's CanUseBloomFilter cardinality limits.
-					const auto probe_rows = it->second.estimated_cardinality;
-					target.max_prf_build_rows = build_has_filter
-					                                ? MaxValue(probe_rows, get->estimated_cardinality)
-					                                : MinValue(probe_rows, MaxValue<idx_t>(4194304, probe_rows / 10));
+					target.allow_prf = true;
 				}
 				create_filter->pushdown_targets.push_back(std::move(target));
 			}
