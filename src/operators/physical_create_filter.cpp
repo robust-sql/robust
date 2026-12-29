@@ -200,7 +200,7 @@ CreateFilterGlobalSinkState::CreateFilterGlobalSinkState(ClientContext &context,
 		collect_prf_bounds.resize(op.bound_column_indices.size(), false);
 		for (const auto &target : op.pushdown_targets) {
 			target.dynamic_filters->ClearFilters(op);
-			if (scan_filter_type == "all" && target.max_prf_build_rows > 0 &&
+			if (scan_filter_type == "all" && target.allow_prf &&
 			    PrefixRangeFilter::SupportedType(target.column_type) &&
 			    (target.column_type.id() != LogicalTypeId::VARCHAR ||
 			     StringType::GetCollation(target.column_type).empty())) {
@@ -395,7 +395,7 @@ void CreateFilterGlobalSinkState::PrepareFilters(ClientContext &context) {
 				continue;
 			}
 			idx_t bits = 0;
-			if (rows > 0 && rows <= target.max_prf_build_rows && collect_prf_bounds[i] && i < column_min_max.size() &&
+			if (rows > 0 && target.allow_prf && collect_prf_bounds[i] && i < column_min_max.size() &&
 			    op.types[filter.chunk_index] == target.column_type) {
 				bits = PrefixRangeBitBudget(column_min_max[i], rows);
 			}
@@ -486,7 +486,7 @@ static void PushDynamicFilters(const PhysicalCreateFilter &op, const CreateFilte
 			Value single_value;
 			if (!cd.over_threshold && cd.values.size() == 1) {
 				single_value = *cd.values.begin();
-			} else if (gsink.collect_prf_bounds[i] && target.max_prf_build_rows &&
+			} else if (gsink.collect_prf_bounds[i] && target.allow_prf &&
 			           op.types[filter.chunk_index] == target.column_type && i < gsink.column_min_max.size()) {
 				const auto &mm = gsink.column_min_max[i];
 				if (mm.has_value && mm.min_val == mm.max_val) {
