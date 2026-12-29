@@ -439,16 +439,13 @@ void CreateFilterGlobalSinkState::InsertChunk(DataChunk &chunk, bool parallel) {
 
 static unique_ptr<ExpressionFilter> CreatePrefixRangeScanFilter(PrefixRangeFilter &filter,
                                                                 const ScanFilterTarget &target) {
-	float threshold;
-	idx_t vectors;
-	GetThresholdAndVectorsToCheck(SelectivityOptionalFilterType::PRF, threshold, vectors);
+	// mandatory, like the bloom filter: the forward probe is a passthrough, so a paused filter would be lost
 	vector<unique_ptr<Expression>> args;
 	args.push_back(make_uniq<BoundReferenceExpression>(target.column_type, 0ULL));
 	auto expr = make_uniq<BoundFunctionExpression>(
 	    BoundScalarFunction(PrefixRangeScalarFun::GetFunction(target.column_type)), std::move(args),
-	    make_uniq<PrefixRangeFunctionData>(&filter, true, target.column_name, target.column_type, threshold, vectors));
-	return make_uniq<ExpressionFilter>(
-	    CreateSelectivityOptionalFilterExpression(std::move(expr), target.column_type, threshold, vectors));
+	    make_uniq<PrefixRangeFunctionData>(&filter, true, target.column_name, target.column_type, 0.0f, idx_t(0)));
+	return make_uniq<ExpressionFilter>(std::move(expr));
 }
 
 static void PushDynamicFilters(const PhysicalCreateFilter &op, const CreateFilterGlobalSinkState &gsink) {
