@@ -201,25 +201,24 @@ CreateFilterGlobalSinkState::CreateFilterGlobalSinkState(ClientContext &context,
 			collect_prf_bounds[i] = true;
 		}
 	}
+	for (const auto &target : op.pushdown_targets) {
+		target.dynamic_filters->ClearFilters(op);
+		if (scan_filter_type == "all" && target.allow_prf && PrefixRangeFilter::SupportedType(target.column_type) &&
+		    (target.column_type.id() != LogicalTypeId::VARCHAR ||
+		     StringType::GetCollation(target.column_type).empty())) {
+			for (idx_t i = 0; i < collect_prf_bounds.size(); i++) {
+				if (op.filter_operation->build_columns[i] == target.build_column &&
+				    op.types[op.bound_column_indices[i]] == target.column_type) {
+					collect_prf_bounds[i] = true;
+				}
+			}
+		}
+	}
 	// resolve shared probe-empty flag once (single-threaded); forward pass only
 	if (op.is_forward_pass) {
 		auto reg = GetProbeEmptyRegistry(context);
 		if (reg) {
 			probe_empty_flag = reg->GetOrCreate(op.filter_operation->probe_table_idx);
-		}
-		for (const auto &target : op.pushdown_targets) {
-			target.dynamic_filters->ClearFilters(op);
-			if (scan_filter_type == "all" && target.allow_prf &&
-			    PrefixRangeFilter::SupportedType(target.column_type) &&
-			    (target.column_type.id() != LogicalTypeId::VARCHAR ||
-			     StringType::GetCollation(target.column_type).empty())) {
-				for (idx_t i = 0; i < collect_prf_bounds.size(); i++) {
-					if (op.filter_operation->build_columns[i] == target.build_column &&
-					    op.types[op.bound_column_indices[i]] == target.column_type) {
-						collect_prf_bounds[i] = true;
-					}
-				}
-			}
 		}
 		if (context.TryGetCurrentSetting("robust_dynamic_or_filter_threshold", v)) {
 			distinct_threshold = v.GetValue<uint64_t>();
@@ -232,7 +231,7 @@ CreateFilterLocalSinkState::CreateFilterLocalSinkState(ClientContext &context, c
     : client_context(context) {
 	local_data = make_uniq<ColumnDataCollection>(client_context, op.types);
 	// initialize min-max and distinct tracking for each build column
-	if (op.is_forward_pass || !op.backward_probe_types.empty()) {
+	if (op.is_forward_pass || !op.backward_probe_types.empty() || !op.pushdown_targets.empty()) {
 		local_min_max.resize(op.bound_column_indices.size());
 	}
 	if (op.is_forward_pass) {
