@@ -1614,13 +1614,28 @@ void RobustOptimizerContextState::LinkProbeFilterToCreateFilter(LogicalOperator 
 	}
 }
 
+// the scan below a probe filter when only row-preserving operators sit in between, so both run in one pipeline,
+// which already waits for the probe filter's CREATE_FILTER
+static LogicalGet *FindScanInProbePipeline(LogicalOperator &probe_filter) {
+	auto *op = probe_filter.children[0].get();
+	while (op->type != LogicalOperatorType::LOGICAL_GET) {
+		const bool row_preserving =
+		    op->type == LogicalOperatorType::LOGICAL_FILTER || op->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+		    (op->type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR && dynamic_cast<LogicalProbeFilter *>(op));
+		if (!row_preserving || op->children.size() != 1) {
+			return nullptr;
+		}
+		op = op->children[0].get();
+	}
+	return &op->Cast<LogicalGet>();
+}
+
 void RobustOptimizerContextState::SetupDynamicFilterPushdown(LogicalOperator *plan) {
 	if (!plan) {
 		return;
 	}
 
-	// collect all forward-pass LogicalCreateFilter operators
-	vector<LogicalCreateFilter *> forward_creates;
+	vector<LogicalCreateFilter *> creates;
 	vector<LogicalOperator *> queue;
 	queue.push_back(plan);
 
@@ -1631,9 +1646,7 @@ void RobustOptimizerContextState::SetupDynamicFilterPushdown(LogicalOperator *pl
 		if (current->type == LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR) {
 			auto *create_filter = dynamic_cast<LogicalCreateFilter *>(current);
 			if (create_filter) {
-				if (create_filter->is_forward_pass) {
-					forward_creates.push_back(create_filter);
-				}
+				creates.push_back(create_filter);
 			}
 		}
 
@@ -1642,29 +1655,43 @@ void RobustOptimizerContextState::SetupDynamicFilterPushdown(LogicalOperator *pl
 		}
 	}
 
-	D_PRINTF("[PUSHDOWN-SETUP] found %zu forward CREATE_FILTERs", forward_creates.size());
+	D_PRINTF("[PUSHDOWN-SETUP] found %zu CREATE_FILTERs", creates.size());
 
-	// for each forward-pass CREATE_FILTER, set up pushdown targets
-	for (auto *create_filter : forward_creates) {
+	// for each CREATE_FILTER, set up pushdown targets
+	for (auto *create_filter : creates) {
 		D_PRINTF("[PUSHDOWN-SETUP] CREATE_FILTER build=table_%llu, related_probe_filter=%zu",
 		         (unsigned long long)create_filter->filter_operation.build_table_idx,
 		         create_filter->related_probe_filter.size());
 		for (auto *probe_filter : create_filter->related_probe_filter) {
-			if (!probe_filter->filter_operation.is_forward_pass) {
-				D_PRINTF("[PUSHDOWN-SETUP]   skipping PROBE_FILTER probe=table_%llu (not forward)",
-				         (unsigned long long)probe_filter->filter_operation.probe_table_idx);
+			const bool forward = probe_filter->filter_operation.is_forward_pass;
+			if (forward != create_filter->is_forward_pass) {
 				continue;
 			}
 
 			idx_t probe_table_idx = probe_filter->filter_operation.probe_table_idx;
-			auto it = table_mgr.table_lookup.find(probe_table_idx);
-			if (it == table_mgr.table_lookup.end()) {
-				D_PRINTF("[PUSHDOWN-SETUP]   probe table_%llu not in table_lookup",
-				         (unsigned long long)probe_table_idx);
-				continue;
+			LogicalGet *get = nullptr;
+			if (forward) {
+				auto it = table_mgr.table_lookup.find(probe_table_idx);
+				if (it == table_mgr.table_lookup.end()) {
+					D_PRINTF("[PUSHDOWN-SETUP]   probe table_%llu not in table_lookup",
+					         (unsigned long long)probe_table_idx);
+					continue;
+				}
+				get = TableManager::FindLogicalGet(it->second.table_op);
+			} else {
+				// backward probes sit above the probe table's own CREATE_FILTER unless it was removed;
+				// push only when every probe column maps onto the scan, so the passthrough loses nothing
+				get = FindScanInProbePipeline(*probe_filter);
+				if (get && (!get->function.filter_pushdown || get->table_index.index != probe_table_idx ||
+				            std::any_of(probe_filter->filter_operation.probe_columns.begin(),
+				                        probe_filter->filter_operation.probe_columns.end(),
+				                        [&](const ColumnBinding &col) {
+					                        return col.table_index != get->table_index ||
+					                               col.column_index >= get->GetColumnIds().size();
+				                        }))) {
+					get = nullptr;
+				}
 			}
-
-			LogicalGet *get = TableManager::FindLogicalGet(it->second.table_op);
 			if (!get) {
 				continue;
 			}
@@ -1704,7 +1731,7 @@ void RobustOptimizerContextState::SetupDynamicFilterPushdown(LogicalOperator *pl
 				target.build_column = probe_filter->filter_operation.build_columns[i];
 				target.column_type = col_type;
 				target.column_name = col_name;
-				if (probe_filter->filter_operation.can_push_prf && get->function.filter_pushdown &&
+				if ((probe_filter->filter_operation.can_push_prf || !forward) && get->function.filter_pushdown &&
 				    probe_col.table_index == get->table_index && primary_idx < get->returned_types.size()) {
 					target.allow_prf = true;
 				}
