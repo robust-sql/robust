@@ -78,7 +78,8 @@ public:
 
 	unordered_map<ColumnBinding, ColumnBinding, ColumnBindingHash> rename_col_bindings;
 
-	unordered_set<idx_t> table_with_filters;
+	// filter operators above each base table's scan
+	unordered_map<idx_t, vector<LogicalOperator *>> table_with_filters;
 
 	bool exist_cycle = false;
 

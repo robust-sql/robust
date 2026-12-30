@@ -101,7 +101,7 @@ void RobustOptimizerContextState::ExtractOperatorsRecursive(LogicalOperator &pla
 			}
 			if (current->type == LogicalOperatorType::LOGICAL_GET) {
 				auto table_idx = current->Cast<LogicalGet>().table_index.index;
-				table_with_filters.insert(table_idx);
+				table_with_filters[table_idx].push_back(op);
 			}
 		}
 

@@ -10,6 +10,8 @@
 #include "duckdb/common/types/hyperloglog.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "utils/debug_utils.hpp"
 #include <algorithm>
 
@@ -194,25 +196,14 @@ struct FilterTableState {
 	idx_t source_idx = DConstants::INVALID_INDEX;
 };
 
-static void TightenProbeRange(BaseStatistics &stats, const Expression &expression) {
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
-	    expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
-		for (auto &child : expression.Cast<BoundConjunctionExpression>().GetChildren()) {
-			TightenProbeRange(stats, *child);
-		}
+static void ApplyBound(BaseStatistics &stats, ExpressionType comparison_type, const Expression &bound) {
+	if (bound.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		return;
 	}
-	if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
-	    !BoundComparisonExpression::IsComparison(expression.GetExpressionType())) {
+	auto value = bound.Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || !value.DefaultTryCastAs(stats.GetType())) {
 		return;
 	}
-	ExpressionType comparison_type;
-	auto constant =
-	    ExpressionFilter::TryGetColumnConstantComparison(expression.Cast<BoundFunctionExpression>(), comparison_type);
-	if (!constant || constant->GetValue().IsNull()) {
-		return;
-	}
-	const auto &value = constant->GetValue();
 	auto lo = NumericStats::Min(stats);
 	auto hi = NumericStats::Max(stats);
 
@@ -239,6 +230,48 @@ static void TightenProbeRange(BaseStatistics &stats, const Expression &expressio
 	}
 }
 
+// table filters reference their own column; filter operator expressions must reference the probe column
+static bool RefersToColumn(RobustOptimizerContextState &state, const Expression &expr, const ColumnBinding &column) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return true;
+	}
+	return expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	       state.ResolveColumnBinding(expr.Cast<BoundColumnRefExpression>().Binding()) == column;
+}
+
+static void TightenProbeRange(RobustOptimizerContextState &state, const ColumnBinding &column, BaseStatistics &stats,
+                              const Expression &expression) {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expression.Cast<BoundConjunctionExpression>().GetChildren()) {
+			TightenProbeRange(state, column, stats, *child);
+		}
+		return;
+	}
+	if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &function = expression.Cast<BoundFunctionExpression>();
+	// treated as inclusive, which can only widen the range
+	if (expression.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
+		if (RefersToColumn(state, BoundBetweenExpression::Input(function), column)) {
+			ApplyBound(stats, ExpressionType::COMPARE_GREATERTHANOREQUALTO, BoundBetweenExpression::LowerBound(function));
+			ApplyBound(stats, ExpressionType::COMPARE_LESSTHANOREQUALTO, BoundBetweenExpression::UpperBound(function));
+		}
+		return;
+	}
+	if (!BoundComparisonExpression::IsComparison(expression.GetExpressionType())) {
+		return;
+	}
+	auto &left = BoundComparisonExpression::Left(function);
+	auto &right = BoundComparisonExpression::Right(function);
+	if (RefersToColumn(state, left, column)) {
+		ApplyBound(stats, expression.GetExpressionType(), right);
+	} else if (RefersToColumn(state, right, column)) {
+		ApplyBound(stats, FlipComparisonExpression(expression.GetExpressionType()), left);
+	}
+}
+
 static void TightenWithLocalPredicate(RobustOptimizerContextState &state, const ColumnBinding &binding,
                                       BaseStatistics &stats) {
 	if (!stats.GetType().IsIntegral() || !NumericStats::HasMinMax(stats)) {
@@ -257,7 +290,16 @@ static void TightenWithLocalPredicate(RobustOptimizerContextState &state, const 
 
 	auto filter = get->table_filters.TryGetFilterByColumnIndex(resolved.column_index);
 	if (filter && filter->filter_type == TableFilterType::EXPRESSION_FILTER) {
-		TightenProbeRange(stats, *filter->Cast<ExpressionFilter>().expr);
+		TightenProbeRange(state, resolved, stats, *filter->Cast<ExpressionFilter>().expr);
+	}
+	// e.g. join key ranges that statistics propagation derives for every table in an equivalence class
+	auto filter_ops = state.table_with_filters.find(resolved.table_index.index);
+	if (filter_ops != state.table_with_filters.end()) {
+		for (auto *filter_op : filter_ops->second) {
+			for (auto &expr : filter_op->expressions) {
+				TightenProbeRange(state, resolved, stats, *expr);
+			}
+		}
 	}
 }
 
