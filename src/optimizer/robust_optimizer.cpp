@@ -1682,13 +1682,13 @@ void RobustOptimizerContextState::SetupDynamicFilterPushdown(LogicalOperator *pl
 				// backward probes sit above the probe table's own CREATE_FILTER unless it was removed;
 				// push only when every probe column maps onto the scan, so the passthrough loses nothing
 				get = FindScanInProbePipeline(*probe_filter);
-				if (get && (!get->function.filter_pushdown || get->table_index.index != probe_table_idx ||
-				            std::any_of(probe_filter->filter_operation.probe_columns.begin(),
-				                        probe_filter->filter_operation.probe_columns.end(),
-				                        [&](const ColumnBinding &col) {
-					                        return col.table_index != get->table_index ||
-					                               col.column_index >= get->GetColumnIds().size();
-				                        }))) {
+				if (get &&
+				    (!get->function.filter_pushdown || get->table_index.index != probe_table_idx ||
+				     std::any_of(probe_filter->filter_operation.probe_columns.begin(),
+				                 probe_filter->filter_operation.probe_columns.end(), [&](const ColumnBinding &col) {
+					                 return col.table_index != get->table_index ||
+					                        col.column_index >= get->GetColumnIds().size();
+				                 }))) {
 					get = nullptr;
 				}
 			}

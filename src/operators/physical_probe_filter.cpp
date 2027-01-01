@@ -148,8 +148,8 @@ OperatorResultType PhysicalProbeFilter::ExecuteInternal(ExecutionContext &contex
 
 	for (int i = 0; i < state.bloom_filters.size(); i++) {
 		if (state.prefix_filters[i]) {
-			result_count = state.prefix_filters[i]->LookupKeys(input.data[bound_column_indices[i]],
-			                                                   state.sel_vector[i], row_num);
+			result_count =
+			    state.prefix_filters[i]->LookupKeys(input.data[bound_column_indices[i]], state.sel_vector[i], row_num);
 			if (result_count == 0) {
 				probe_timer.reset();
 				if (profiling_stats) {

@@ -255,7 +255,8 @@ static void TightenProbeRange(RobustOptimizerContextState &state, const ColumnBi
 	// treated as inclusive, which can only widen the range
 	if (expression.GetExpressionType() == ExpressionType::COMPARE_BETWEEN) {
 		if (RefersToColumn(state, BoundBetweenExpression::Input(function), column)) {
-			ApplyBound(stats, ExpressionType::COMPARE_GREATERTHANOREQUALTO, BoundBetweenExpression::LowerBound(function));
+			ApplyBound(stats, ExpressionType::COMPARE_GREATERTHANOREQUALTO,
+			           BoundBetweenExpression::LowerBound(function));
 			ApplyBound(stats, ExpressionType::COMPARE_LESSTHANOREQUALTO, BoundBetweenExpression::UpperBound(function));
 		}
 		return;
